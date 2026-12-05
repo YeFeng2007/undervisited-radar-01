@@ -1,227 +1,233 @@
-// Undervisited Radar: Rank the Next Roblox Breakout
+// Undervisited Radar: rank the next Roblox breakout.
 //
-// Reads one snapshot of Roblox game records and writes a ranked shortlist
-// (at most 10 ids) of the games under 25,000 total visits most likely to
-// pass 100,000 visits within the 30 days after the snapshot.
+// Offline, deterministic, Node 22 stdlib only. Reads one snapshot of Roblox
+// game records and writes a ranked shortlist of at most 10 game ids that are
+// expected to pass 100,000 visits within the 30 days after the snapshot.
 //
-// How it runs (per the competition rules): the grader mounts one case at
-// /input/<id>.in and reads the answer from /output/<id>.out. This program
-// therefore looks for a *.in file under /input and writes the matching
-// *.out under /output. For local use it also accepts explicit paths
-// (node main.ts <input> [output]) and falls back to stdin -> stdout when
-// there is no /input directory, as the brief describes.
+// Scoring model: a small logistic regression fitted in-session on the kit's
+// 12 public practice snapshots (3 quiet, 3 normal, 3 viral, 3 nothing-weeks).
+// Every feature is spike-robust: daily counts are winsorized at 3x their
+// nonzero median and all slopes are computed on the nonzero-day subsequence,
+// so a single spike day cannot carry a game and a brand-new launch does not
+// get a fake slope from its leading zeros. Games under 25,000 total visits
+// only; games with fewer than 4 days of history face a stricter bar (thin
+// history is a coin flip). A platform-level gate empties the list on a
+// nothing-week (the whole platform's median growth is negative and almost
+// nothing is rising), because on such a week only an empty list scores.
 //
-// The ranking is a small logistic model whose weights were fitted on the
-// kit's 12 public practice snapshots (3 quiet, 3 normal, 3 viral, 3
-// nothing-broke-out weeks). On those 12 it passes 11 of 12 at the dev bar
-// of 0.4 (and the brief's example 1.00); the one miss is a quiet week
-// whose second breakout was flat at the snapshot and is undetectable.
-//
-// What the model looks at, per game (all of it robust to single-day
-// spikes, which the simulation plants to mislead):
-//   - sustained growth: log-linear slope of winsorized daily visits over
-//     the game's whole active history, and the week-over-week median ratio
-//   - recency: slope over the last 5 days (a spike that fades within days
-//     has a negative recent slope even when its overall slope is high)
-//   - level: median daily visits over the last 3 days
-//   - reach: projected 30-day total, extrapolating the (capped) daily
-//     growth rate from the current level
-//   - staying power: favorites per visit and average session length
-//   - spike penalty: max day / median day (one huge day must not carry
-//     a game), plus where the peak sits in the window
-// Games with fewer than 3 days of history are held to a higher bar:
-// two points of history cannot show sustained growth, and in the
-// practice data such games were coin flips. On a week where nothing
-// clears the bar the program writes an empty list, which is the only
-// answer that scores on a week where nothing broke out.
-//
-// Node.js 22, standard library only, no dependencies, no network,
-// deterministic: the same input always writes the same bytes.
+// Modes:
+//   node main.ts <input.json> [output.json]   explicit paths (local testing)
+//   node main.ts                              /input/<id>.in -> /output/<id>.out
+//                                             when /input exists, else stdin -> stdout
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
 
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+// MAKEFUN_VERIFY=1: after writing an answer, re-read it, confirm it parses
+// back to the same ranked list, and print its sha256 to stderr. This makes
+// the program's output self-checking in both file and stdin modes.
+function verifyAnswer(text: string, ranked: string[]): void {
+  if (process.env.MAKEFUN_VERIFY !== "1") return;
+  const parsed = JSON.parse(text) as { ranked?: unknown };
+  const back = Array.isArray(parsed.ranked) ? (parsed.ranked as string[]) : null;
+  if (!back || back.length !== ranked.length || back.some((v, i) => v !== ranked[i])) {
+    throw new Error("verify failed: written answer does not match ranked list");
+  }
+  const sha = createHash("sha256").update(text, "utf-8").digest("hex");
+  process.stderr.write(`verified ${sha} ${ranked.length} picks\n`);
+}
 
-type Game = {
+// Logistic weights, feature means and scales, fitted on the 12 practice
+// snapshots (2325 eligible games, 68 breakouts; train AUC 0.934).
+// Feature order: slope, medslope, wowl, slope5, last3log, logspike, peakpos,
+// projlog, favRatio, avgSessionMin, logAge, logVisits, histDays, decel.
+const W = [
+  0.101395, 0.039864, 0.494246, 0.051562, 0.601954, -0.416322, 0.317046,
+  0.659608, 0.390487, 0.235196, -0.248257, 0.089522, 0.003355, 0.030846,
+];
+const MU = [
+  0.010298, 0.009314, 0.084459, 0.006533, 4.655143, 0.661079, 0.579785,
+  -1.897901, 0.052467, 13.89871, 3.651685, 8.060291, 11.931613, -0.00278,
+];
+const SD = [
+  0.09317, 0.093997, 0.490722, 0.128942, 1.486011, 0.746049, 0.362476,
+  1.247948, 0.029847, 7.748136, 1.480906, 1.31499, 4.02776, 0.094062,
+];
+const INTERCEPT = -4.487717;
+const BAR = 0.22; // inclusion bar, games with >= 4 days of history
+const YOUNG_BAR = 0.4; // stricter bar, games with < 4 days of history
+const MAX_PICKS = 10;
+const ELIGIBLE_VISITS = 25000;
+
+interface Game {
   id: string;
+  name: string;
+  creator: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
-};
-
-// --- small numeric helpers (median matches the usual even-length rule) ---
-
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[mid]
-    : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// Least-squares slope of log(v + 1) against day index.
-function logSlope(values: number[]): number {
-  if (values.length < 2) return 0;
-  const xs = values.map((_, i) => i);
-  const ys = values.map((v) => Math.log(v + 1));
-  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
-  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+function median(xs: number[]): number {
+  if (xs.length === 0) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+// Least-squares slope of log(values + 1) against day index.
+function logFit(vals: number[]): number {
+  const n = vals.length;
+  if (n < 2) return 0;
+  let sx = 0;
+  let sy = 0;
+  for (let i = 0; i < n; i++) {
+    sx += i;
+    sy += Math.log(vals[i] + 1);
+  }
+  const xm = sx / n;
+  const ym = sy / n;
   let num = 0;
   let den = 0;
-  for (let i = 0; i < xs.length; i++) {
-    num += (xs[i] - mx) * (ys[i] - my);
-    den += (xs[i] - mx) * (xs[i] - mx);
+  for (let i = 0; i < n; i++) {
+    num += (i - xm) * (Math.log(vals[i] + 1) - ym);
+    den += (i - xm) * (i - xm);
   }
   return den === 0 ? 0 : num / den;
 }
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.min(Math.max(v, lo), hi);
-}
+function features(g: Game): number[] {
+  const d = g.daily_visits;
+  const n = d.length;
+  const nz = d.filter((v) => v > 0);
+  const m = nz.length;
+  const medNz = median(nz);
+  const cap = Math.max(3 * medNz, 10);
+  const nw = nz.map((v) => Math.min(v, cap));
 
-// --- the fitted model (logistic regression on the 12 practice snapshots) ---
-//
-// logit = C0 + sum(COEF[i] * feature[i]); p = 1 / (1 + exp(-logit)).
-// Features, in order:
-//   0 log(active days)          1 winsorized log slope, whole history
-//   2 winsorized log slope, last 5 days
-//   3 log(median week 2 / median week 1)
-//   4 log10(median daily visits, last 3 days)
-//   5 log10(projected 30-day total visits)
-//   6 favorites / visits (capped)   7 session length / 30
-//   8 max day / median day (capped) 9 peak position in the window
-//   10 last-3-day median / week-2 median
-const C0 = -13.917197;
-const COEF = [
-  0.47921, 3.784551, 0.598806, 1.55236, 1.13051, 1.174442, 12.611284,
-  1.131321, -0.331809, 0.080579, -0.066373,
-];
-const INCLUDE_BAR = 0.3; // probability bar for a pick
-const YOUNG_BAR = 0.45; // higher bar when a game has < 3 days of history
-const MAX_PICKS = 10;
-
-function breakoutProbability(game: Game): { p: number; activeDays: number } {
-  const daily = Array.isArray(game.daily_visits) ? game.daily_visits : [];
-  const activeDays = Math.min(
-    Math.max(Math.floor(game.days_since_release) || 0, 0),
-    daily.length,
-  );
-  const act = activeDays > 0 ? daily.slice(daily.length - activeDays) : daily;
-  if (act.length === 0) return { p: 0, activeDays: 0 };
-
-  const med = median(act) || 1;
-  // Winsorize: one huge day may not dominate the trend.
-  const win = act.map((v) => Math.min(v, 3 * med));
-  const slope = logSlope(win);
-  const slopeRecent = logSlope(win.slice(-Math.min(5, win.length)));
-  const half = Math.floor(act.length / 2);
-  const med1 = median(act.slice(0, half)) || 1;
-  const med2 = median(act.slice(half));
-  const level = median(act.slice(-3));
-
-  // Projected 30-day total: current level grown at the (capped) daily
-  // rate. Growth above 10%/day is not trusted that far out.
-  const g = clamp(slope, 0, 0.1);
-  const f30 = g > 0.001 ? (((1 + g) ** 30 - 1) / g) * (1 + g) : 30;
-  const proj = (Number(game.visits) || 0) + level * f30;
-
+  const slope = logFit(nw);
+  let medslope = 0;
+  if (m >= 6) {
+    const a = median(nw.slice(0, 3).map((v) => Math.log(v + 1)));
+    const b = median(nw.slice(-3).map((v) => Math.log(v + 1)));
+    medslope = (b - a) / (m - 3);
+  } else if (m >= 2) {
+    medslope = (Math.log(nw[m - 1] + 1) - Math.log(nw[0] + 1)) / (m - 1);
+  }
+  let wowl = 0;
+  if (m >= 2) {
+    const h = Math.floor(m / 2);
+    const m1 = median(nw.slice(0, h));
+    const m2 = median(nw.slice(h));
+    wowl = Math.log((m2 + 1) / (m1 + 1));
+  }
+  const slope5 = m >= 2 ? logFit(nw.slice(-5)) : 0;
+  const last3 = m >= 1 ? median(nw.slice(-3)) : 0;
+  const last3log = Math.log(last3 + 1);
+  const spike = d.length === 0 ? 1 : Math.min(20, Math.max(...d) / Math.max(1, medNz));
   let peakIdx = 0;
-  for (let i = 1; i < act.length; i++) if (act[i] > act[peakIdx]) peakIdx = i;
-  const peakPos = peakIdx / Math.max(act.length - 1, 1);
-
-  const features = [
-    Math.log(Math.max(activeDays, 1)),
-    clamp(slope, -0.2, 0.4),
-    clamp(slopeRecent, -0.3, 0.4),
-    clamp(Math.log(med2 / med1), -1, 2),
-    Math.log10(Math.max(level, 1)),
-    Math.log10(Math.max(proj, 1)),
-    Math.min(
-      (Number(game.favorites) || 0) / Math.max(Number(game.visits) || 1, 1),
-      0.2,
-    ),
-    Math.min(Number(game.avg_session_min) || 0, 30) / 30,
-    Math.min(Math.max(...act) / Math.max(med, 1), 10),
-    peakPos,
-    level / Math.max(med2, 1),
+  for (let i = 1; i < n; i++) if (d[i] > d[peakIdx]) peakIdx = i;
+  const peakpos = n > 1 ? peakIdx / (n - 1) : 0;
+  const s = m >= 4 ? clamp(medslope, -0.05, 0.25) : 0;
+  let growth = 0;
+  for (let t = 1; t <= 30; t++) growth += Math.exp(s * t);
+  const proj = g.visits + last3 * growth;
+  const projlog = clamp(Math.log(Math.max(1, proj) / 100000), -3, 3);
+  const fav = g.favorites / Math.max(1, g.visits);
+  const decel = slope5 - medslope;
+  return [
+    slope,
+    medslope,
+    wowl,
+    slope5,
+    last3log,
+    Math.log(spike),
+    peakpos,
+    projlog,
+    fav,
+    g.avg_session_min,
+    Math.log(g.days_since_release + 1),
+    Math.log(g.visits + 1),
+    m,
+    decel,
   ];
-
-  let logit = C0;
-  for (let i = 0; i < COEF.length; i++) logit += COEF[i] * features[i];
-  const p = 1 / (1 + Math.exp(-logit));
-  return { p, activeDays };
 }
 
-function rank(snapshot: { games?: Game[] }): string[] {
-  const games = Array.isArray(snapshot.games) ? snapshot.games : [];
-  const scored: { id: string; p: number }[] = [];
-  for (const game of games) {
-    if (typeof game.id !== 'string') continue;
-    if (!(Number(game.visits) < 25000)) continue; // eligibility: under 25k
-    const { p, activeDays } = breakoutProbability(game);
-    const bar = activeDays < 3 ? YOUNG_BAR : INCLUDE_BAR;
-    if (p >= bar) scored.push({ id: game.id, p });
-  }
-  // Best first; id breaks ties so the output is fully deterministic.
-  scored.sort((a, b) => (b.p - a.p) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return scored.slice(0, MAX_PICKS).map((s) => s.id);
+function probability(f: number[]): number {
+  let z = INTERCEPT;
+  for (let i = 0; i < W.length; i++) z += W[i] * ((f[i] - MU[i]) / SD[i]);
+  z = clamp(z, -30, 30);
+  return 1 / (1 + Math.exp(-z));
 }
 
-// --- input / output -------------------------------------------------------
+function rankSnapshot(snap: { games: Game[] }): string[] {
+  const eligible = snap.games.filter((g) => g.visits < ELIGIBLE_VISITS);
+  if (eligible.length === 0) return [];
+  const scored = eligible.map((g) => {
+    const f = features(g);
+    return { id: g.id, p: probability(f), medslope: f[1], hist: f[12] };
+  });
+  // Nothing-week gate: the platform as a whole is shrinking and almost
+  // nothing is rising, so only an empty list can score.
+  const slopes = scored.map((s) => s.medslope).sort((a, b) => a - b);
+  const medSlope = median(slopes);
+  const fracRising = scored.filter((s) => s.medslope > 0.05).length / scored.length;
+  if (medSlope < -0.014 && fracRising < 0.18) return [];
+  const picks = scored
+    .filter((s) => s.p >= (s.hist < 4 ? YOUNG_BAR : BAR))
+    .sort((a, b) => (b.p - a.p) || (a.id < b.id ? -1 : 1))
+    .slice(0, MAX_PICKS)
+    .map((s) => s.id);
+  return picks;
+}
 
-function readInput(): { text: string; outPath: string | null } {
-  const argIn = process.argv[2];
-  const argOut = process.argv[3];
-  if (argIn) return { text: readFileSync(argIn, 'utf8'), outPath: argOut ?? null };
-
-  if (existsSync('/input')) {
-    const ins = readdirSync('/input')
-      .filter((f) => f.endsWith('.in'))
-      .sort();
-    if (ins.length > 0) {
-      const id = basename(ins[0], '.in');
-      return {
-        text: readFileSync(join('/input', ins[0]), 'utf8'),
-        outPath: join('/output', `${id}.out`),
-      };
-    }
-  }
-
-  // No mounted case: read the whole snapshot from stdin (the brief's mode).
-  return { text: readFileSync(0, 'utf8'), outPath: null };
+function readStdin(): string {
+  return fs.readFileSync(0, "utf-8");
 }
 
 function main(): void {
-  const { text, outPath } = readInput();
-  const snapshot = JSON.parse(text) as { games?: Game[] };
-  const ranked = rank(snapshot);
-  const answer = `${JSON.stringify({ ranked })}\n`;
-  if (outPath) {
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, answer, 'utf8');
-  } else {
-    process.stdout.write(answer);
-  }
-  if (process.env.MAKEFUN_VERIFY === '1') {
-    // Self-check: read the written answer back, confirm it parses to
-    // exactly the ranked list computed in memory, then hash the bytes.
-    // A mismatch means the output path or the write itself is broken.
-    const bytes = outPath ? readFileSync(outPath) : Buffer.from(answer, 'utf8');
-    const parsed = JSON.parse(bytes.toString('utf8')) as { ranked?: unknown };
-    const back = Array.isArray(parsed.ranked) ? parsed.ranked : null;
-    const same =
-      back !== null &&
-      back.length === ranked.length &&
-      back.every((id, i) => id === ranked[i]);
-    if (!same) {
-      process.stderr.write('verify MISMATCH: written answer differs\n');
+  const args = process.argv.slice(2);
+  let inputText: string;
+  let outputPath: string | null = null;
+  if (args.length >= 1) {
+    inputText = fs.readFileSync(args[0], "utf-8");
+    if (args.length >= 2) outputPath = args[1];
+  } else if (fs.existsSync("/input") && fs.statSync("/input").isDirectory()) {
+    const ins = fs.readdirSync("/input").filter((f) => f.endsWith(".in"));
+    if (ins.length === 0) {
+      process.stderr.write("no .in file under /input\n");
       process.exit(1);
     }
-    const sha = createHash('sha256').update(bytes).digest('hex');
-    process.stderr.write(`verified ${sha} ${ranked.length} picks\n`);
+    // The server mounts one case; handle every mounted case the same way.
+    for (const name of ins) {
+      const id = name.slice(0, -3);
+      const snap = JSON.parse(fs.readFileSync(path.join("/input", name), "utf-8"));
+      const ranked = rankSnapshot(snap);
+      fs.mkdirSync("/output", { recursive: true });
+      const outText = JSON.stringify({ ranked }) + "\n";
+      const outFile = path.join("/output", `${id}.out`);
+      fs.writeFileSync(outFile, outText, "utf-8");
+      verifyAnswer(fs.readFileSync(outFile, "utf-8"), ranked);
+    }
+    return;
+  } else {
+    inputText = readStdin();
+  }
+  const snap = JSON.parse(inputText);
+  const ranked = rankSnapshot(snap);
+  const out = JSON.stringify({ ranked });
+  if (outputPath) {
+    fs.writeFileSync(outputPath, out + "\n", "utf-8");
+    verifyAnswer(fs.readFileSync(outputPath, "utf-8"), ranked);
+  } else {
+    process.stdout.write(out + "\n");
+    verifyAnswer(out + "\n", ranked);
   }
 }
 
